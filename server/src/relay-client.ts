@@ -139,5 +139,10 @@ function rejectAllPending(err: Error) {
 
 /** Run arbitrary Plugin API code inside Figma; resolves with the last expression's value. */
 export function exec(code: string): Promise<unknown> {
-  return callPlugin("execute", { code });
+  return callPlugin("execute", { code }).then((r) => {
+    if (r && typeof r === "object" && "value" in r) {
+      return r.value;
+    }
+    return r;
+  });
 }

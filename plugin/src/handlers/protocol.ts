@@ -28,3 +28,16 @@ export async function requireNode<T extends SceneNode | PageNode>(
   if (!node) throw new Error(`no node ${nodeId}`);
   return node as T;
 }
+
+/**
+ * dynamic-page manifests require loading a non-current page before its nodes
+ * can be exported/rendered; otherwise Figma's export promise never settles.
+ */
+export async function ensureNodeLoaded(node: BaseNode): Promise<void> {
+  let cur: BaseNode | null = node;
+  while (cur && cur.type !== "PAGE") cur = cur.parent;
+  const page = cur as PageNode | null;
+  if (page && page !== figma.currentPage && typeof page.loadAsync === "function") {
+    await page.loadAsync();
+  }
+}

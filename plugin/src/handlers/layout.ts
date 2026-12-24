@@ -1,6 +1,6 @@
 import { z } from "./schema";
 import * as R from "remeda";
-import { method, requireNode } from "./protocol";
+import { method, requireNode, ensureNodeLoaded } from "./protocol";
 import { bytesToBase64 } from "./serialize";
 
 interface LayoutBox {
@@ -41,6 +41,7 @@ export const getLayout = method(
   }),
   async ({ nodeId, cell, tolerance: tol, maxDepth, render }) => {
     const node = await requireNode<SceneNode>(nodeId);
+    await ensureNodeLoaded(node);
     if (!("absoluteBoundingBox" in node)) throw new Error(`no frame ${nodeId}`);
     const origin = node.absoluteBoundingBox;
     if (!origin) throw new Error(`node ${nodeId} has no bounds`);
@@ -208,6 +209,17 @@ const KIND_COLORS: Record<string, RGB> = {
 const RED: RGB = { r: 0.9, g: 0.1, b: 0.1 };
 const GREEN: RGB = { r: 0.1, g: 0.6, b: 0.3 };
 
+function removeQuietly(node: BaseNode | null | undefined) {
+  if (!node) return;
+  try {
+    node.remove();
+  } catch (err) {
+    try {
+      console.warn("[figma-bridge] failed to remove temp node", node.id, err);
+    } catch {}
+  }
+}
+
 async function renderLayout(
   node: SceneNode,
   boxes: LayoutBox[],
@@ -217,103 +229,133 @@ async function renderLayout(
 ) {
   const width = node.width;
   const height = node.height;
-  await figma.loadFontAsync({ family: "Inter", style: "Regular" });
-  const canvas = figma.createFrame();
-  canvas.name = "figma-bridge layout (temporary)";
-  canvas.resize(width, height);
-  canvas.x = node.x + width + 200;
-  canvas.y = node.y;
-  canvas.fills = [{ type: "SOLID", color: { r: 1, g: 1, b: 1 } }];
-
-  const label = (text: string, x: number, y: number, color: RGB, size = 6) => {
-    const t = figma.createText();
-    t.fontName = { family: "Inter", style: "Regular" };
-    t.fontSize = size;
-    t.characters = text;
-    t.fills = [{ type: "SOLID", color }];
-    t.x = x;
-    t.y = y;
-    canvas.appendChild(t);
-  };
-  const stroke = (x: number, y: number, w: number, h: number, color: RGB, weight: number, dash: number[] = []) => {
-    const r = figma.createRectangle();
-    r.resize(Math.max(w, 0.01), Math.max(h, 0.01));
-    r.x = x;
-    r.y = y;
-    r.fills = [];
-    r.strokes = [{ type: "SOLID", color }];
-    r.strokeWeight = weight;
-    r.strokeAlign = "INSIDE";
-    r.dashPattern = dash;
-    canvas.appendChild(r);
-    return r;
-  };
-  const guide = (x: number, color: RGB) => {
-    const l = figma.createLine();
-    l.resize(height, 0);
-    l.rotation = 90;
-    l.x = x;
-    l.y = height;
-    l.strokes = [{ type: "SOLID", color }];
-    l.strokeWeight = 0.75;
-    l.dashPattern = [4, 4];
-    canvas.appendChild(l);
-  };
-
-  let note: string | undefined;
   try {
-    const shot = await node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: 1 } });
-    const bg = figma.createRectangle();
-    bg.resize(width, height);
-    bg.fills = [{ type: "IMAGE", imageHash: figma.createImage(shot).hash, scaleMode: "FILL" }];
-    bg.opacity = 0.2;
-    canvas.appendChild(bg);
+    await figma.loadFontAsync({ family: "Inter", style: "Regular" });
   } catch (err) {
-    note = `no screenshot underlay: ${err instanceof Error ? err.message : String(err)}`;
+    throw new Error(`layout render unavailable: could not load Inter Regular: ${err instanceof Error ? err.message : String(err)}`);
   }
-
-  columns.forEach((c, i) => {
-    guide(c.at, KIND_COLORS.T);
-    label(`x ${c.at} (${c.count})`, c.at + 2, 1 + (i % 3) * 7, KIND_COLORS.T);
-  });
-  rightEdges.forEach((c, i) => {
-    guide(c.at, GREEN);
-    label(`${c.at} (${c.count})`, c.at - 30, height - 8 - (i % 3) * 7, GREEN);
-  });
-
-  const overflowIds = new Set(issues.overflow.map((o) => o.id));
-  for (const b of boxes) {
-    const bad = overflowIds.has(b.id);
-    const color = bad ? RED : KIND_COLORS[b.kind];
-    stroke(b.x, b.y, b.w, b.h, color, bad ? 1.5 : 0.75);
-    label(
-      `${b.id} ${b.kind} ${R.round(b.x, 1)},${R.round(b.y, 1)} ${R.round(b.w, 1)}x${R.round(b.h, 1)}`,
-      b.x + 2, b.y + 1, color,
-    );
-  }
-
-  const byId = new Map(boxes.map((b) => [b.id, b]));
-  for (const o of issues.overlaps) {
-    const a = byId.get(o.a.split(" ")[0]);
-    const b = byId.get(o.b.split(" ")[0]);
-    if (!a || !b) continue;
-    const x = Math.max(a.x, b.x);
-    const y = Math.max(a.y, b.y);
-    const r = stroke(x, y, Math.min(a.x + a.w, b.x + b.w) - x, Math.min(a.y + a.h, b.y + b.h) - y, RED, 1);
-    r.fills = [{ type: "SOLID", color: RED, opacity: 0.15 }];
-  }
-  for (const m of issues.nearMiss) {
-    const b = byId.get(m.id);
-    if (!b) continue;
-    const y = b.y + Math.min(b.h / 2, 12);
-    stroke(Math.min(m.at, m.column), y, Math.abs(m.at - m.column), 0.01, RED, 1.5);
-    label(`${m.edge} off by ${R.round(Math.abs(m.at - m.column), 1)}`, Math.max(m.at, m.column) + 2, y - 3, RED);
-  }
-
+  const canvas = figma.createFrame();
   try {
-    const bytes = await canvas.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: 2 } });
+    canvas.name = "figma-bridge layout (temporary)";
+    canvas.resize(width, height);
+    canvas.x = node.x + width + 200;
+    canvas.y = node.y;
+    canvas.fills = [{ type: "SOLID", color: { r: 1, g: 1, b: 1 } }];
+
+    const label = (text: string, x: number, y: number, color: RGB, size = 6) => {
+      const t = figma.createText();
+      try {
+        t.fontName = { family: "Inter", style: "Regular" };
+        t.fontSize = size;
+        t.characters = text;
+        t.fills = [{ type: "SOLID", color }];
+        t.x = x;
+        t.y = y;
+        canvas.appendChild(t);
+      } catch (err) {
+        removeQuietly(t);
+        throw err;
+      }
+    };
+    const stroke = (x: number, y: number, w: number, h: number, color: RGB, weight: number, dash: number[] = []) => {
+      const r = figma.createRectangle();
+      try {
+        r.resize(Math.max(w, 0.01), Math.max(h, 0.01));
+        r.x = x;
+        r.y = y;
+        r.fills = [];
+        r.strokes = [{ type: "SOLID", color }];
+        r.strokeWeight = weight;
+        r.strokeAlign = "INSIDE";
+        r.dashPattern = dash;
+        canvas.appendChild(r);
+      } catch (err) {
+        removeQuietly(r);
+        throw err;
+      }
+      return r;
+    };
+    const guide = (x: number, color: RGB) => {
+      const l = figma.createLine();
+      try {
+        l.resize(height, 0);
+        l.rotation = 90;
+        l.x = x;
+        l.y = height;
+        l.strokes = [{ type: "SOLID", color }];
+        l.strokeWeight = 0.75;
+        l.dashPattern = [4, 4];
+        canvas.appendChild(l);
+      } catch (err) {
+        removeQuietly(l);
+        throw err;
+      }
+    };
+
+    let note: string | undefined;
+    try {
+      await ensureNodeLoaded(node);
+      const shot = await node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: 1 } });
+      const bg = figma.createRectangle();
+      try {
+        bg.resize(width, height);
+        bg.fills = [{ type: "IMAGE", imageHash: figma.createImage(shot).hash, scaleMode: "FILL" }];
+        bg.opacity = 0.2;
+        canvas.appendChild(bg);
+      } catch (err) {
+        removeQuietly(bg);
+        throw err;
+      }
+    } catch (err) {
+      note = `no screenshot underlay: ${err instanceof Error ? err.message : String(err)}`;
+    }
+
+    columns.forEach((c, i) => {
+      guide(c.at, KIND_COLORS.T);
+      label(`x ${c.at} (${c.count})`, c.at + 2, 1 + (i % 3) * 7, KIND_COLORS.T);
+    });
+    rightEdges.forEach((c, i) => {
+      guide(c.at, GREEN);
+      label(`${c.at} (${c.count})`, c.at - 30, height - 8 - (i % 3) * 7, GREEN);
+    });
+
+    const overflowIds = new Set(issues.overflow.map((o) => o.id));
+    for (const b of boxes) {
+      const bad = overflowIds.has(b.id);
+      const color = bad ? RED : KIND_COLORS[b.kind];
+      stroke(b.x, b.y, b.w, b.h, color, bad ? 1.5 : 0.75);
+      label(
+        `${b.id} ${b.kind} ${R.round(b.x, 1)},${R.round(b.y, 1)} ${R.round(b.w, 1)}x${R.round(b.h, 1)}`,
+        b.x + 2, b.y + 1, color,
+      );
+    }
+
+    const byId = new Map(boxes.map((b) => [b.id, b]));
+    for (const o of issues.overlaps) {
+      const a = byId.get(o.a.split(" ")[0]);
+      const b = byId.get(o.b.split(" ")[0]);
+      if (!a || !b) continue;
+      const x = Math.max(a.x, b.x);
+      const y = Math.max(a.y, b.y);
+      const r = stroke(x, y, Math.min(a.x + a.w, b.x + b.w) - x, Math.min(a.y + a.h, b.y + b.h) - y, RED, 1);
+      r.fills = [{ type: "SOLID", color: RED, opacity: 0.15 }];
+    }
+    for (const m of issues.nearMiss) {
+      const b = byId.get(m.id);
+      if (!b) continue;
+      const y = b.y + Math.min(b.h / 2, 12);
+      stroke(Math.min(m.at, m.column), y, Math.abs(m.at - m.column), 0.01, RED, 1.5);
+      label(`${m.edge} off by ${R.round(Math.abs(m.at - m.column), 1)}`, Math.max(m.at, m.column) + 2, y - 3, RED);
+    }
+
+    let bytes: Uint8Array;
+    try {
+      bytes = await canvas.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: 2 } });
+    } catch (err) {
+      throw new Error(`layout render export failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
     return { data: bytesToBase64(bytes), mimeType: "image/png", note };
   } finally {
-    canvas.remove();
+    removeQuietly(canvas);
   }
 }

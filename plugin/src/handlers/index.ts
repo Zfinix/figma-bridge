@@ -27,24 +27,64 @@ export const METHODS: Record<string, MethodDef> = {
 };
 
 export function dispatch(msg: BridgeRequest): void {
-  if (msg.type !== "request" || typeof msg.id !== "number" || typeof msg.method !== "string") return;
-  const id: number = msg.id;
-  const def = METHODS[msg.method];
-  if (!def) {
-    reply(id, false, null, `unknown method ${msg.method}`);
-    return;
+  try {
+    handle(msg);
+  } catch (err) {
+    safeReply(typeof msg?.id === "number" ? msg.id : -1, false, null, errorMessage(err));
   }
-  const parsed = def.schema.safeParse(msg.params ?? {});
-  if (!parsed.success) {
-    const issue = parsed.error.issues.map((i: { path: string; message: string }) => `${i.path}: ${i.message}`).join("; ");
-    reply(id, false, null, `bad params for ${msg.method}: ${issue}`);
-    return;
-  }
-  Promise.resolve(def.run(parsed.data))
-    .then((result) => reply(id, true, result, null))
-    .catch((err) => reply(id, false, null, err instanceof Error ? err.message : String(err)));
 }
 
-function reply(id: number, ok: boolean, result: unknown, error: string | null) {
-  figma.ui.postMessage({ source: "figma-bridge", type: "response", id, ok, result, error });
+function handle(msg: BridgeRequest): void {
+  if (msg?.type !== "request") return;
+  if (typeof msg.id !== "number" || typeof msg.method !== "string") {
+    safeReply(typeof msg.id === "number" ? msg.id : -1, false, null, "bad request: expected numeric id and string method");
+    return;
+  }
+  const id: number = msg.id;
+  const method = msg.method;
+  if (!Object.prototype.hasOwnProperty.call(METHODS, method)) {
+    safeReply(id, false, null, `unknown method ${method}`);
+    return;
+  }
+  const def = METHODS[method];
+
+  let replied = false;
+  const finish = (ok: boolean, result: unknown, error: string | null) => {
+    if (replied) return;
+    replied = true;
+    safeReply(id, ok, result, error);
+  };
+
+  try {
+    const parsed = def.schema.safeParse(msg.params ?? {});
+    if (!parsed.success) {
+      const issue = parsed.error.issues.map((i: { path: string; message: string }) => `${i.path}: ${i.message}`).join("; ");
+      finish(false, null, `bad params for ${method}: ${issue}`);
+      return;
+    }
+    // Promise.resolve().then(...) turns a synchronous throw inside `run` into
+    // a rejection so it always flows through the single reply path.
+    Promise.resolve()
+      .then(() => def.run(parsed.data))
+      .then(
+        (result) => finish(true, result, null),
+        (err) => finish(false, null, errorMessage(err)),
+      );
+  } catch (err) {
+    finish(false, null, errorMessage(err));
+  }
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function safeReply(id: number, ok: boolean, result: unknown, error: string | null) {
+  try {
+    figma.ui.postMessage({ source: "figma-bridge", type: "response", id, ok, result, error });
+  } catch (err) {
+    try {
+      console.warn("[figma-bridge] failed to post reply", id, err);
+    } catch {}
+  }
 }
