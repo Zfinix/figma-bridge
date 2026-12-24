@@ -7,6 +7,25 @@ import { callPlugin, exec, selectionCache } from "../relay-client";
 import { defineTool, image, json, text, type Content } from "./registry";
 import { SELECTION_CACHE_MS, wildcardToRegex } from "../util";
 
+const LayoutResponse = z.object({
+  map: z.string(),
+  image: z.object({ data: z.string(), mimeType: z.string() }).nullish(),
+}).loose();
+const ScreenshotResponse = z.object({
+  data: z.string(),
+  mimeType: z.string(),
+  note: z.string().nullish(),
+}).loose();
+const FillImageResponse = z.object({
+  data: z.string(),
+  mimeType: z.string().nullish(),
+  size: z.number().optional(),
+}).loose();
+const ExportResponse = z.object({
+  data: z.string(),
+  mimeType: z.string(),
+}).loose();
+
 export const getBasicInfo = defineTool({
   description:
     "Get essential context about the current file in one cheap call: file name, every page, the top-level frames (artboards) of the current page with dimensions, font families in use, and local paint styles (design tokens). Call get_basic_info first to understand the canvas situation before any other tool.",
@@ -17,8 +36,11 @@ export const getBasicInfo = defineTool({
   const file = figma.root;
   const page = figma.currentPage;
   const fonts = new Set();
-  for (const n of page.findAll(n => n.type === "TEXT")) {
-    try { fonts.add(n.fontName.family); } catch {}
+  for (const n of page.findAll(n => n.type === "TEXT" || n.type === "STICKY" || n.type === "SHAPE_WITH_TEXT" || n.type === "CONNECTOR" || n.type === "TABLE_CELL")) {
+    try {
+      const t = n.type === "TEXT" ? n : ("text" in n ? n.text : null);
+      if (t && t.fontName && typeof t.fontName === "object" && typeof t.fontName.family === "string") fonts.add(t.fontName.family);
+    } catch {}
   }
   return {
     fileName: file.name,
@@ -31,7 +53,9 @@ export const getBasicInfo = defineTool({
       x: "x" in c ? c.x : null, y: "y" in c ? c.y : null,
     })),
     fonts: [...fonts],
-    paintStyles: (await figma.getLocalPaintStylesAsync()).map(s => ({ name: s.name, id: s.id })),
+    paintStyles: typeof figma.getLocalPaintStylesAsync === "function"
+      ? (await figma.getLocalPaintStylesAsync()).map(s => ({ name: s.name, id: s.id }))
+      : [],
   };
 })()`).then(json),
 });
@@ -80,7 +104,7 @@ export const findNodes = defineTool({
 
     if (args.text) {
       const re = wildcardToRegex(args.text).source;
-      checks.push(`n.type === "TEXT" && /${re}/.test(n.characters)`);
+      checks.push(`(() => { const t = textOf(n); return !!t && typeof t.characters === "string" && /${re}/.test(t.characters); })()`);
       matched.push(`{ textValue: ${esc(args.text)} }`);
     }
     if (args.color) {
@@ -97,9 +121,9 @@ export const findNodes = defineTool({
             : solidHex(value.replace("#", "").toLowerCase()),
         );
       } else if (name === "font-size") {
-        checks.push(`n.type === "TEXT" && typeof n.fontSize === "number" && Math.abs(n.fontSize - ${Number(value)}) < 0.01`);
+        checks.push(`(() => { const t = textOf(n); return !!t && typeof t.fontSize === "number" && Math.abs(t.fontSize - ${Number(value)}) < 0.01; })()`);
       } else if (name === "font-family") {
-        checks.push(`n.type === "TEXT" && n.fontName && typeof n.fontName === "object" && n.fontName.family === ${esc(value)}`);
+        checks.push(`(() => { const t = textOf(n); return !!t && t.fontName && typeof t.fontName === "object" && t.fontName.family === ${esc(value)}; })()`);
       } else if (name === "opacity") {
         checks.push(`"opacity" in n && Math.abs(n.opacity - ${Number(value)}) < 0.01`);
       } else if (name === "width") {
@@ -115,13 +139,25 @@ export const findNodes = defineTool({
     const page = args.page_id
       ? `await figma.getNodeByIdAsync(${JSON.stringify(args.page_id)})`
       : "figma.currentPage";
+    const predicate = checks.length > 0 ? `n => ${checks.join(" && ")}` : "n => true";
     return exec(`return (async () => {
   const styleNames = {};
-  for (const s of (await figma.getLocalPaintStylesAsync())) styleNames[s.id] = s.name;
+  if (typeof figma.getLocalPaintStylesAsync === "function") {
+    for (const s of (await figma.getLocalPaintStylesAsync())) styleNames[s.id] = s.name;
+  }
   const page = ${page};
   if (!page) throw new Error("page not found");
+  if (page.type !== "PAGE") throw new Error("page_id is not a page");
+  if (page !== figma.currentPage && typeof page.loadAsync === "function") await page.loadAsync();
+  const textOf = (n) => {
+    try {
+      if (n.type === "TEXT") return n;
+      if ("text" in n && n.text && typeof n.text === "object") return n.text;
+    } catch {}
+    return null;
+  };
   const out = [];
-  for (const n of page.findAll(n => ${checks.join(" && ")})) {
+  for (const n of page.findAll(${predicate})) {
     const entry = { id: n.id, name: n.name, type: n.type };
     try {
       if ("fills" in n && Array.isArray(n.fills)) {
@@ -207,15 +243,17 @@ export const getTreeSummary = defineTool({
   if (!root) throw new Error("node not found");
   const max = ${depth};
   const out = [];
-  function walk(n, d, pad) {
+  async function walk(n, d, pad) {
+    if (n.type === "DOCUMENT" && typeof figma.loadAllPagesAsync === "function") await figma.loadAllPagesAsync();
+    if (n.type === "PAGE" && n !== figma.currentPage && typeof n.loadAsync === "function") await n.loadAsync();
     const size = ("width" in n && "height" in n) ? Math.round(n.width) + "x" + Math.round(n.height) : "?";
     out.push(pad + n.type + " " + JSON.stringify(n.name) + " " + n.id + " " + size);
     if ("children" in n) {
       if (d >= max) { if (n.children.length) out.push(pad + "  ... " + n.children.length + " children"); return; }
-      for (const c of n.children) walk(c, d + 1, pad + "  ");
+      for (const c of n.children) await walk(c, d + 1, pad + "  ");
     }
   }
-  walk(root, 0, "");
+  await walk(root, 0, "");
   return { summary: out.join("\\n"), lines: out.length };
 })()`).then(json);
   },
@@ -247,7 +285,8 @@ export const getLayout = defineTool({
       tolerance: args.tolerance,
       maxDepth: args.max_depth,
       render: args.render,
-    }).then((r: any) => {
+    }).then((raw: unknown) => {
+      const r = LayoutResponse.parse(raw);
       const { map, image: img, ...rest } = r;
       const c: Content[] = [];
       if (img) c.push(image(img.data, img.mimeType));
@@ -272,7 +311,8 @@ export const getScreenshot = defineTool({
       nodeId: args.node_id,
       format: args.format ?? "png",
       scale: args.scale ?? 1,
-    }).then((r: any) => {
+    }).then((raw: unknown) => {
+      const r = ScreenshotResponse.parse(raw);
       const c: Content[] = [image(r.data, r.mimeType)];
       if (r.note) c.push(...text(r.note));
       return c;
@@ -309,7 +349,16 @@ export const getComputedStyles = defineTool({
     const s = {};
     try { if ("fills" in n && Array.isArray(n.fills)) s.fills = n.fills.filter(f => f.visible !== false).map(paint); } catch {}
     try { if ("strokes" in n && Array.isArray(n.strokes)) s.strokes = n.strokes.map(paint); } catch {}
-    try { if (n.type === "TEXT" && typeof n.fontSize === "number") { s.fontSize = n.fontSize; s.fontFamily = n.fontName.family; s.fontStyle = n.fontName.style; } } catch {}
+    try {
+      const t = n.type === "TEXT" ? n : ("text" in n && n.text && typeof n.text === "object" ? n.text : null);
+      if (t) {
+        if (typeof t.fontSize === "number") s.fontSize = t.fontSize;
+        if (t.fontName && typeof t.fontName === "object") {
+          if (typeof t.fontName.family === "string") s.fontFamily = t.fontName.family;
+          if (typeof t.fontName.style === "string") s.fontStyle = t.fontName.style;
+        }
+      }
+    } catch {}
     try { if ("cornerRadius" in n && typeof n.cornerRadius === "number") s.cornerRadius = n.cornerRadius; } catch {}
     try { if ("opacity" in n) s.opacity = n.opacity; } catch {}
     out[id] = s;
@@ -329,14 +378,26 @@ export const getFillImage = defineTool({
   if (!n) throw new Error("node not found");
   const fill = "fills" in n && Array.isArray(n.fills) ? n.fills.find(f => f.type === "IMAGE" && f.visible !== false) : null;
   if (!fill) throw new Error("node has no image fill");
-  const img = figma.getImageByHash(fill.imageHash);
+  if (!fill.imageHash) throw new Error("image fill has no imageHash");
+  const img = typeof figma.getImageByHash === "function" ? figma.getImageByHash(fill.imageHash) : null;
+  if (!img) throw new Error("image fill has no image data");
+  if (typeof img.getBytesAsync !== "function") throw new Error("image data is unavailable in this editor");
   const bytes = await img.getBytesAsync();
   const b64 = await figma.base64Encode(bytes);
-  return { data: b64, mimeType: img.getMimeTypeAsync ? await img.getMimeTypeAsync() : "image/png", size: bytes.length };
-})()`).then((r: any) => [
-    image(r.data, r.mimeType ?? "image/png"),
-    ...text(`size: ${r.size} bytes`),
-  ]),
+  let mimeType = "image/png";
+  try {
+    if (typeof img.getMimeTypeAsync === "function") {
+      const m = await img.getMimeTypeAsync();
+      if (typeof m === "string") mimeType = m;
+    }
+  } catch {}
+  return { data: b64, mimeType, size: bytes.length };
+})()`).then((raw: unknown) => {
+    const r = FillImageResponse.parse(raw);
+    const c: Content[] = [image(r.data, r.mimeType ?? "image/png")];
+    if (typeof r.size === "number") c.push(...text(`size: ${r.size} bytes`));
+    return c;
+  }),
 });
 
 export const exportNode = defineTool({
@@ -353,7 +414,8 @@ export const exportNode = defineTool({
       nodeId: args.node_id,
       format: args.format ?? "png",
       scale: args.scale,
-    }).then((r: any) => {
+    }).then((raw: unknown) => {
+      const r = ExportResponse.parse(raw);
       if (r.mimeType === "image/svg+xml") {
         return text(Buffer.from(r.data, "base64").toString("utf8"));
       }

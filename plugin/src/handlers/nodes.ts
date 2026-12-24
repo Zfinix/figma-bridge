@@ -1,5 +1,5 @@
 import { z } from "./schema";
-import { method, requireNode } from "./protocol";
+import { method, requireNode, ensureNodeLoaded } from "./protocol";
 import { serialize, bytesToBase64, base64ToBytes, MIME_BY_FORMAT } from "./serialize";
 
 const parentOf = async (parentId?: string) => {
@@ -11,6 +11,18 @@ const xy = (params: { x?: number; y?: number }, node: { x: number; y: number }) 
   if (params.x !== undefined) node.x = params.x;
   if (params.y !== undefined) node.y = params.y;
 };
+
+/** Remove a temporary node without ever letting cleanup throw. */
+function removeQuietly(node: BaseNode | null | undefined) {
+  if (!node) return;
+  try {
+    node.remove();
+  } catch (err) {
+    try {
+      console.warn("[figma-bridge] failed to remove temp node", node.id, err);
+    } catch {}
+  }
+}
 
 export const createFrame = method(
   z.object({
@@ -33,20 +45,27 @@ export const createFrame = method(
   }),
   async (p) => {
     const parent = await parentOf(p.parentId);
+    if (!parent) throw new Error(`parent ${p.parentId} cannot accept children`);
     const frame = figma.createFrame();
-    frame.name = p.name ?? "Frame";
-    frame.resize(p.width, p.height);
-    xy(p, frame);
-    if (p.fills) frame.fills = p.fills;
-    if (p.cornerRadius !== undefined) frame.cornerRadius = p.cornerRadius;
-    if (p.layoutMode && p.layoutMode !== "NONE") {
-      frame.layoutMode = p.layoutMode;
-      for (const [key, value] of Object.entries(p) as [string, number | string | undefined][]) {
-        if (value === undefined || !["itemSpacing", "paddingLeft", "paddingRight", "paddingTop", "paddingBottom", "primaryAxisAlignItems", "counterAxisAlignItems"].includes(key)) continue;
-        (frame as unknown as Record<string, unknown>)[key] = value;
+    try {
+      frame.name = p.name ?? "Frame";
+      frame.resize(p.width, p.height);
+      xy(p, frame);
+      if (p.fills) frame.fills = p.fills;
+      if (p.cornerRadius !== undefined) frame.cornerRadius = p.cornerRadius;
+      if (p.layoutMode && p.layoutMode !== "NONE") {
+        frame.layoutMode = p.layoutMode;
+        for (const [key, value] of Object.entries(p) as [string, number | string | undefined][]) {
+          if (value === undefined || !["itemSpacing", "paddingLeft", "paddingRight", "paddingTop", "paddingBottom", "primaryAxisAlignItems", "counterAxisAlignItems"].includes(key)) continue;
+          (frame as unknown as Record<string, unknown>)[key] = value;
+        }
       }
+      parent.appendChild(frame);
+    } catch (err) {
+      removeQuietly(frame);
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`could not create frame (maybe an auto-layout or fill property is unsupported in this editor): ${reason}`);
     }
-    parent.appendChild(frame);
     return { id: frame.id, name: frame.name };
   },
 );
@@ -68,17 +87,30 @@ export const createText = method(
   }),
   async (p) => {
     const parent = await parentOf(p.parentId);
+    if (!parent) throw new Error(`parent ${p.parentId} cannot accept children`);
     const text = figma.createText();
-    text.name = p.name ?? "Text";
-    if (p.fontName) text.fontName = p.fontName;
-    text.characters = p.characters;
-    if (p.fontSize !== undefined) text.fontSize = p.fontSize;
-    if (p.fills) text.fills = p.fills;
-    if (p.textAlignHorizontal) text.textAlignHorizontal = p.textAlignHorizontal;
-    if (p.textAutoResize) text.textAutoResize = p.textAutoResize;
-    if (p.width !== undefined && p.height !== undefined) text.resize(p.width, p.height);
-    xy(p, text);
-    parent.appendChild(text);
+    try {
+      text.name = p.name ?? "Text";
+      if (p.fontName) {
+        try {
+          await figma.loadFontAsync(p.fontName);
+        } catch (err) {
+          throw new Error(`unsupported font ${p.fontName.family} ${p.fontName.style}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        text.fontName = p.fontName;
+      }
+      text.characters = p.characters;
+      if (p.fontSize !== undefined) text.fontSize = p.fontSize;
+      if (p.fills) text.fills = p.fills;
+      if (p.textAlignHorizontal) text.textAlignHorizontal = p.textAlignHorizontal;
+      if (p.textAutoResize) text.textAutoResize = p.textAutoResize;
+      if (p.width !== undefined && p.height !== undefined) text.resize(p.width, p.height);
+      xy(p, text);
+      parent.appendChild(text);
+    } catch (err) {
+      removeQuietly(text);
+      throw err;
+    }
     return { id: text.id, name: text.name };
   },
 );
@@ -87,11 +119,22 @@ export const setProperties = method(
   z.object({ nodeId: z.string(), properties: z.record(z.any()) }),
   async ({ nodeId, properties }) => {
     const node = await requireNode(nodeId);
-    const applied = Object.keys(properties);
+    const rec = node as unknown as Record<string, unknown>;
+    const applied: string[] = [];
+    const failed: { key: string; error: string }[] = [];
     for (const [key, value] of Object.entries(properties)) {
-      (node as unknown as Record<string, unknown>)[key] = value;
+      try {
+        rec[key] = value;
+        applied.push(key);
+      } catch (err) {
+        failed.push({ key, error: err instanceof Error ? err.message : String(err) });
+      }
     }
-    return { id: node.id, applied };
+    if (applied.length === 0 && failed.length > 0) {
+      const detail = failed.map((f) => `${f.key}: ${f.error}`).join("; ");
+      throw new Error(`failed to set properties on ${nodeId}: ${detail}`);
+    }
+    return { id: node.id, applied, failed };
   },
 );
 
@@ -107,10 +150,15 @@ export const cloneNode = method(
   async ({ nodeId, parentId, ...pos }) => {
     const node = await requireNode<SceneNode>(nodeId);
     const copy = node.clone();
-    const parent = parentId ? await parentOf(parentId) : node.parent;
-    if (!parent) throw new Error(`no node ${parentId}`);
-    (parent as SceneNode & { appendChild: (n: BaseNode) => void }).appendChild(copy);
-    xy(pos, copy);
+    try {
+      const parent = parentId ? await parentOf(parentId) : node.parent;
+      if (!parent) throw new Error(`no node ${parentId}`);
+      (parent as SceneNode & { appendChild: (n: BaseNode) => void }).appendChild(copy);
+      xy(pos, copy);
+    } catch (err) {
+      removeQuietly(copy);
+      throw err;
+    }
     return { id: copy.id, name: copy.name };
   },
 );
@@ -158,11 +206,22 @@ export const setStrokes = paint("strokes");
 export const importComponent = method(
   z.object({ componentKey: z.string(), parentId: z.string().optional(), x: z.number().optional(), y: z.number().optional() }),
   async ({ componentKey, parentId, ...pos }) => {
-    const component = await figma.importComponentByKeyAsync(componentKey);
+    let component: ComponentNode;
+    try {
+      component = await figma.importComponentByKeyAsync(componentKey);
+    } catch (err) {
+      throw new Error(`could not import component ${componentKey}: ${err instanceof Error ? err.message : String(err)}`);
+    }
     const instance = component.createInstance();
-    const parent = await parentOf(parentId);
-    parent.appendChild(instance);
-    xy(pos, instance);
+    try {
+      const parent = await parentOf(parentId);
+      if (!parent) throw new Error(`parent ${parentId} cannot accept children`);
+      parent.appendChild(instance);
+      xy(pos, instance);
+    } catch (err) {
+      removeQuietly(instance);
+      throw err;
+    }
     return { id: instance.id, name: instance.name, componentKey };
   },
 );
@@ -199,7 +258,7 @@ export const screenshot = method(
       note = "viewport export approximated by rendering all top-level nodes";
     }
     const figFormat = format.toUpperCase() as "PNG" | "JPG";
-    const bytes = await node.exportAsync({ format: figFormat, constraint: { type: "SCALE", value: scale } });
+    const bytes = await exportBytes(node, { format: figFormat, constraint: { type: "SCALE", value: scale } }, figFormat);
     return { data: bytesToBase64(bytes), mimeType: MIME_BY_FORMAT[figFormat], note };
   },
 );
@@ -219,10 +278,23 @@ export const exportNode = method(
       figFormat === "PNG" || figFormat === "JPG"
         ? { format: figFormat, constraint: { type: "SCALE", value: scale } }
         : { format: figFormat };
-    const bytes = await node.exportAsync(settings);
+    const bytes = await exportBytes(node, settings, figFormat);
     return { data: bytesToBase64(bytes), mimeType: MIME_BY_FORMAT[figFormat] };
   },
 );
+
+async function exportBytes(node: SceneNode | PageNode, settings: ExportSettings, format: string): Promise<Uint8Array> {
+  await ensureNodeLoaded(node);
+  try {
+    return await node.exportAsync(settings);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `export of node ${node.id} (${node.type}) as ${format} failed: ${reason}. ` +
+      `The format or settings may be unsupported in this editor.`,
+    );
+  }
+}
 
 export const notify = method(z.object({ message: z.string() }), ({ message }) => {
   figma.notify(message);
@@ -238,4 +310,3 @@ export const execute = method(z.object({ code: z.string() }), async ({ code }) =
   const fn = new Function("figma", `"use strict";\nreturn (async () => {\n${code}\n})();`);
   return { value: serialize(await fn(figma)) };
 });
-

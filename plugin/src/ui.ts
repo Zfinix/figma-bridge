@@ -36,11 +36,10 @@ function setLast(method: string) {
 }
 
 function connect() {
-  console.log(`[figma-bridge] dialing ${RELAY_URL}`);
   try {
     ws = new WebSocket(RELAY_URL);
   } catch (err) {
-    console.log(`[figma-bridge] dial failed: ${err}`);
+    console.warn(`[figma-bridge] dial failed: ${err}`);
     setStatus("figma-bridge blocked: " + (err instanceof Error ? err.message : String(err)), true);
     scheduleReconnect();
     return;
@@ -83,7 +82,6 @@ function connect() {
       setStatus("figma-bridge moved to another Figma window");
       return;
     }
-    console.log("[figma-bridge] relay closed the socket, retrying");
     setStatus("figma-bridge relay unreachable, retrying\u2026", true);
     scheduleReconnect();
   };

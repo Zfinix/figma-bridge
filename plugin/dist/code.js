@@ -305,6 +305,15 @@
       throw new Error(`no node ${nodeId}`);
     return node;
   }
+  async function ensureNodeLoaded(node) {
+    let cur = node;
+    while (cur && cur.type !== "PAGE")
+      cur = cur.parent;
+    const page = cur;
+    if (page && page !== figma.currentPage && typeof page.loadAsync === "function") {
+      await page.loadAsync();
+    }
+  }
 
   // src/handlers/serialize.ts
   var MAX_DEPTH = 8;
@@ -444,6 +453,7 @@
     render: z.boolean().default(true)
   }), async ({ nodeId, cell, tolerance: tol, maxDepth, render }) => {
     const node = await requireNode(nodeId);
+    await ensureNodeLoaded(node);
     if (!("absoluteBoundingBox" in node))
       throw new Error(`no frame ${nodeId}`);
     const origin = node.absoluteBoundingBox;
@@ -599,100 +609,141 @@
   };
   var RED = { r: 0.9, g: 0.1, b: 0.1 };
   var GREEN = { r: 0.1, g: 0.6, b: 0.3 };
+  function removeQuietly(node) {
+    if (!node)
+      return;
+    try {
+      node.remove();
+    } catch (err) {
+      try {
+        console.warn("[figma-bridge] failed to remove temp node", node.id, err);
+      } catch {}
+    }
+  }
   async function renderLayout(node, boxes, columns, rightEdges, issues) {
     const width = node.width;
     const height = node.height;
-    await figma.loadFontAsync({ family: "Inter", style: "Regular" });
-    const canvas = figma.createFrame();
-    canvas.name = "figma-bridge layout (temporary)";
-    canvas.resize(width, height);
-    canvas.x = node.x + width + 200;
-    canvas.y = node.y;
-    canvas.fills = [{ type: "SOLID", color: { r: 1, g: 1, b: 1 } }];
-    const label = (text, x, y, color, size = 6) => {
-      const t10 = figma.createText();
-      t10.fontName = { family: "Inter", style: "Regular" };
-      t10.fontSize = size;
-      t10.characters = text;
-      t10.fills = [{ type: "SOLID", color }];
-      t10.x = x;
-      t10.y = y;
-      canvas.appendChild(t10);
-    };
-    const stroke = (x, y, w, h, color, weight, dash = []) => {
-      const r5 = figma.createRectangle();
-      r5.resize(Math.max(w, 0.01), Math.max(h, 0.01));
-      r5.x = x;
-      r5.y = y;
-      r5.fills = [];
-      r5.strokes = [{ type: "SOLID", color }];
-      r5.strokeWeight = weight;
-      r5.strokeAlign = "INSIDE";
-      r5.dashPattern = dash;
-      canvas.appendChild(r5);
-      return r5;
-    };
-    const guide = (x, color) => {
-      const l = figma.createLine();
-      l.resize(height, 0);
-      l.rotation = 90;
-      l.x = x;
-      l.y = height;
-      l.strokes = [{ type: "SOLID", color }];
-      l.strokeWeight = 0.75;
-      l.dashPattern = [4, 4];
-      canvas.appendChild(l);
-    };
-    let note;
     try {
-      const shot = await node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: 1 } });
-      const bg = figma.createRectangle();
-      bg.resize(width, height);
-      bg.fills = [{ type: "IMAGE", imageHash: figma.createImage(shot).hash, scaleMode: "FILL" }];
-      bg.opacity = 0.2;
-      canvas.appendChild(bg);
+      await figma.loadFontAsync({ family: "Inter", style: "Regular" });
     } catch (err) {
-      note = `no screenshot underlay: ${err instanceof Error ? err.message : String(err)}`;
+      throw new Error(`layout render unavailable: could not load Inter Regular: ${err instanceof Error ? err.message : String(err)}`);
     }
-    columns.forEach((c, i4) => {
-      guide(c.at, KIND_COLORS.T);
-      label(`x ${c.at} (${c.count})`, c.at + 2, 1 + i4 % 3 * 7, KIND_COLORS.T);
-    });
-    rightEdges.forEach((c, i4) => {
-      guide(c.at, GREEN);
-      label(`${c.at} (${c.count})`, c.at - 30, height - 8 - i4 % 3 * 7, GREEN);
-    });
-    const overflowIds = new Set(issues.overflow.map((o) => o.id));
-    for (const b of boxes) {
-      const bad = overflowIds.has(b.id);
-      const color = bad ? RED : KIND_COLORS[b.kind];
-      stroke(b.x, b.y, b.w, b.h, color, bad ? 1.5 : 0.75);
-      label(`${b.id} ${b.kind} ${n6(b.x, 1)},${n6(b.y, 1)} ${n6(b.w, 1)}x${n6(b.h, 1)}`, b.x + 2, b.y + 1, color);
-    }
-    const byId = new Map(boxes.map((b) => [b.id, b]));
-    for (const o of issues.overlaps) {
-      const a3 = byId.get(o.a.split(" ")[0]);
-      const b = byId.get(o.b.split(" ")[0]);
-      if (!a3 || !b)
-        continue;
-      const x = Math.max(a3.x, b.x);
-      const y = Math.max(a3.y, b.y);
-      const r5 = stroke(x, y, Math.min(a3.x + a3.w, b.x + b.w) - x, Math.min(a3.y + a3.h, b.y + b.h) - y, RED, 1);
-      r5.fills = [{ type: "SOLID", color: RED, opacity: 0.15 }];
-    }
-    for (const m of issues.nearMiss) {
-      const b = byId.get(m.id);
-      if (!b)
-        continue;
-      const y = b.y + Math.min(b.h / 2, 12);
-      stroke(Math.min(m.at, m.column), y, Math.abs(m.at - m.column), 0.01, RED, 1.5);
-      label(`${m.edge} off by ${n6(Math.abs(m.at - m.column), 1)}`, Math.max(m.at, m.column) + 2, y - 3, RED);
-    }
+    const canvas = figma.createFrame();
     try {
-      const bytes = await canvas.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: 2 } });
+      canvas.name = "figma-bridge layout (temporary)";
+      canvas.resize(width, height);
+      canvas.x = node.x + width + 200;
+      canvas.y = node.y;
+      canvas.fills = [{ type: "SOLID", color: { r: 1, g: 1, b: 1 } }];
+      const label = (text, x, y, color, size = 6) => {
+        const t10 = figma.createText();
+        try {
+          t10.fontName = { family: "Inter", style: "Regular" };
+          t10.fontSize = size;
+          t10.characters = text;
+          t10.fills = [{ type: "SOLID", color }];
+          t10.x = x;
+          t10.y = y;
+          canvas.appendChild(t10);
+        } catch (err) {
+          removeQuietly(t10);
+          throw err;
+        }
+      };
+      const stroke = (x, y, w, h, color, weight, dash = []) => {
+        const r5 = figma.createRectangle();
+        try {
+          r5.resize(Math.max(w, 0.01), Math.max(h, 0.01));
+          r5.x = x;
+          r5.y = y;
+          r5.fills = [];
+          r5.strokes = [{ type: "SOLID", color }];
+          r5.strokeWeight = weight;
+          r5.strokeAlign = "INSIDE";
+          r5.dashPattern = dash;
+          canvas.appendChild(r5);
+        } catch (err) {
+          removeQuietly(r5);
+          throw err;
+        }
+        return r5;
+      };
+      const guide = (x, color) => {
+        const l = figma.createLine();
+        try {
+          l.resize(height, 0);
+          l.rotation = 90;
+          l.x = x;
+          l.y = height;
+          l.strokes = [{ type: "SOLID", color }];
+          l.strokeWeight = 0.75;
+          l.dashPattern = [4, 4];
+          canvas.appendChild(l);
+        } catch (err) {
+          removeQuietly(l);
+          throw err;
+        }
+      };
+      let note;
+      try {
+        await ensureNodeLoaded(node);
+        const shot = await node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: 1 } });
+        const bg = figma.createRectangle();
+        try {
+          bg.resize(width, height);
+          bg.fills = [{ type: "IMAGE", imageHash: figma.createImage(shot).hash, scaleMode: "FILL" }];
+          bg.opacity = 0.2;
+          canvas.appendChild(bg);
+        } catch (err) {
+          removeQuietly(bg);
+          throw err;
+        }
+      } catch (err) {
+        note = `no screenshot underlay: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      columns.forEach((c, i4) => {
+        guide(c.at, KIND_COLORS.T);
+        label(`x ${c.at} (${c.count})`, c.at + 2, 1 + i4 % 3 * 7, KIND_COLORS.T);
+      });
+      rightEdges.forEach((c, i4) => {
+        guide(c.at, GREEN);
+        label(`${c.at} (${c.count})`, c.at - 30, height - 8 - i4 % 3 * 7, GREEN);
+      });
+      const overflowIds = new Set(issues.overflow.map((o) => o.id));
+      for (const b of boxes) {
+        const bad = overflowIds.has(b.id);
+        const color = bad ? RED : KIND_COLORS[b.kind];
+        stroke(b.x, b.y, b.w, b.h, color, bad ? 1.5 : 0.75);
+        label(`${b.id} ${b.kind} ${n6(b.x, 1)},${n6(b.y, 1)} ${n6(b.w, 1)}x${n6(b.h, 1)}`, b.x + 2, b.y + 1, color);
+      }
+      const byId = new Map(boxes.map((b) => [b.id, b]));
+      for (const o of issues.overlaps) {
+        const a3 = byId.get(o.a.split(" ")[0]);
+        const b = byId.get(o.b.split(" ")[0]);
+        if (!a3 || !b)
+          continue;
+        const x = Math.max(a3.x, b.x);
+        const y = Math.max(a3.y, b.y);
+        const r5 = stroke(x, y, Math.min(a3.x + a3.w, b.x + b.w) - x, Math.min(a3.y + a3.h, b.y + b.h) - y, RED, 1);
+        r5.fills = [{ type: "SOLID", color: RED, opacity: 0.15 }];
+      }
+      for (const m of issues.nearMiss) {
+        const b = byId.get(m.id);
+        if (!b)
+          continue;
+        const y = b.y + Math.min(b.h / 2, 12);
+        stroke(Math.min(m.at, m.column), y, Math.abs(m.at - m.column), 0.01, RED, 1.5);
+        label(`${m.edge} off by ${n6(Math.abs(m.at - m.column), 1)}`, Math.max(m.at, m.column) + 2, y - 3, RED);
+      }
+      let bytes;
+      try {
+        bytes = await canvas.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: 2 } });
+      } catch (err) {
+        throw new Error(`layout render export failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
       return { data: bytesToBase64(bytes), mimeType: "image/png", note };
     } finally {
-      canvas.remove();
+      removeQuietly(canvas);
     }
   }
 
@@ -708,6 +759,17 @@
     if (params.y !== undefined)
       node.y = params.y;
   };
+  function removeQuietly2(node) {
+    if (!node)
+      return;
+    try {
+      node.remove();
+    } catch (err) {
+      try {
+        console.warn("[figma-bridge] failed to remove temp node", node.id, err);
+      } catch {}
+    }
+  }
   var createFrame = method(z.object({
     parentId: z.string().optional(),
     name: z.string().optional(),
@@ -727,23 +789,31 @@
     counterAxisAlignItems: z.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional()
   }), async (p) => {
     const parent = await parentOf(p.parentId);
+    if (!parent)
+      throw new Error(`parent ${p.parentId} cannot accept children`);
     const frame = figma.createFrame();
-    frame.name = p.name ?? "Frame";
-    frame.resize(p.width, p.height);
-    xy(p, frame);
-    if (p.fills)
-      frame.fills = p.fills;
-    if (p.cornerRadius !== undefined)
-      frame.cornerRadius = p.cornerRadius;
-    if (p.layoutMode && p.layoutMode !== "NONE") {
-      frame.layoutMode = p.layoutMode;
-      for (const [key, value] of Object.entries(p)) {
-        if (value === undefined || !["itemSpacing", "paddingLeft", "paddingRight", "paddingTop", "paddingBottom", "primaryAxisAlignItems", "counterAxisAlignItems"].includes(key))
-          continue;
-        frame[key] = value;
+    try {
+      frame.name = p.name ?? "Frame";
+      frame.resize(p.width, p.height);
+      xy(p, frame);
+      if (p.fills)
+        frame.fills = p.fills;
+      if (p.cornerRadius !== undefined)
+        frame.cornerRadius = p.cornerRadius;
+      if (p.layoutMode && p.layoutMode !== "NONE") {
+        frame.layoutMode = p.layoutMode;
+        for (const [key, value] of Object.entries(p)) {
+          if (value === undefined || !["itemSpacing", "paddingLeft", "paddingRight", "paddingTop", "paddingBottom", "primaryAxisAlignItems", "counterAxisAlignItems"].includes(key))
+            continue;
+          frame[key] = value;
+        }
       }
+      parent.appendChild(frame);
+    } catch (err) {
+      removeQuietly2(frame);
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`could not create frame (maybe an auto-layout or fill property is unsupported in this editor): ${reason}`);
     }
-    parent.appendChild(frame);
     return { id: frame.id, name: frame.name };
   });
   var createText = method(z.object({
@@ -761,32 +831,56 @@
     y: z.number().optional()
   }), async (p) => {
     const parent = await parentOf(p.parentId);
+    if (!parent)
+      throw new Error(`parent ${p.parentId} cannot accept children`);
     const text = figma.createText();
-    text.name = p.name ?? "Text";
-    if (p.fontName)
-      text.fontName = p.fontName;
-    text.characters = p.characters;
-    if (p.fontSize !== undefined)
-      text.fontSize = p.fontSize;
-    if (p.fills)
-      text.fills = p.fills;
-    if (p.textAlignHorizontal)
-      text.textAlignHorizontal = p.textAlignHorizontal;
-    if (p.textAutoResize)
-      text.textAutoResize = p.textAutoResize;
-    if (p.width !== undefined && p.height !== undefined)
-      text.resize(p.width, p.height);
-    xy(p, text);
-    parent.appendChild(text);
+    try {
+      text.name = p.name ?? "Text";
+      if (p.fontName) {
+        try {
+          await figma.loadFontAsync(p.fontName);
+        } catch (err) {
+          throw new Error(`unsupported font ${p.fontName.family} ${p.fontName.style}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        text.fontName = p.fontName;
+      }
+      text.characters = p.characters;
+      if (p.fontSize !== undefined)
+        text.fontSize = p.fontSize;
+      if (p.fills)
+        text.fills = p.fills;
+      if (p.textAlignHorizontal)
+        text.textAlignHorizontal = p.textAlignHorizontal;
+      if (p.textAutoResize)
+        text.textAutoResize = p.textAutoResize;
+      if (p.width !== undefined && p.height !== undefined)
+        text.resize(p.width, p.height);
+      xy(p, text);
+      parent.appendChild(text);
+    } catch (err) {
+      removeQuietly2(text);
+      throw err;
+    }
     return { id: text.id, name: text.name };
   });
   var setProperties = method(z.object({ nodeId: z.string(), properties: z.record(z.any()) }), async ({ nodeId, properties }) => {
     const node = await requireNode(nodeId);
-    const applied = Object.keys(properties);
+    const rec = node;
+    const applied = [];
+    const failed = [];
     for (const [key, value] of Object.entries(properties)) {
-      node[key] = value;
+      try {
+        rec[key] = value;
+        applied.push(key);
+      } catch (err) {
+        failed.push({ key, error: err instanceof Error ? err.message : String(err) });
+      }
     }
-    return { id: node.id, applied };
+    if (applied.length === 0 && failed.length > 0) {
+      const detail = failed.map((f) => `${f.key}: ${f.error}`).join("; ");
+      throw new Error(`failed to set properties on ${nodeId}: ${detail}`);
+    }
+    return { id: node.id, applied, failed };
   });
   var deleteNode = method(z.object({ nodeId: z.string() }), async ({ nodeId }) => {
     const node = await requireNode(nodeId);
@@ -797,11 +891,16 @@
   var cloneNode = method(z.object({ nodeId: z.string(), parentId: z.string().optional(), x: z.number().optional(), y: z.number().optional() }), async ({ nodeId, parentId, ...pos }) => {
     const node = await requireNode(nodeId);
     const copy = node.clone();
-    const parent = parentId ? await parentOf(parentId) : node.parent;
-    if (!parent)
-      throw new Error(`no node ${parentId}`);
-    parent.appendChild(copy);
-    xy(pos, copy);
+    try {
+      const parent = parentId ? await parentOf(parentId) : node.parent;
+      if (!parent)
+        throw new Error(`no node ${parentId}`);
+      parent.appendChild(copy);
+      xy(pos, copy);
+    } catch (err) {
+      removeQuietly2(copy);
+      throw err;
+    }
     return { id: copy.id, name: copy.name };
   });
   var setImageFill = method(z.object({ nodeId: z.string(), base64: z.string(), scaleMode: z.enum(["FILL", "FIT", "CROP", "TILE"]).default("FILL") }), async ({ nodeId, base64, scaleMode }) => {
@@ -832,11 +931,23 @@
   var setFills = paint("fills");
   var setStrokes = paint("strokes");
   var importComponent = method(z.object({ componentKey: z.string(), parentId: z.string().optional(), x: z.number().optional(), y: z.number().optional() }), async ({ componentKey, parentId, ...pos }) => {
-    const component = await figma.importComponentByKeyAsync(componentKey);
+    let component;
+    try {
+      component = await figma.importComponentByKeyAsync(componentKey);
+    } catch (err) {
+      throw new Error(`could not import component ${componentKey}: ${err instanceof Error ? err.message : String(err)}`);
+    }
     const instance = component.createInstance();
-    const parent = await parentOf(parentId);
-    parent.appendChild(instance);
-    xy(pos, instance);
+    try {
+      const parent = await parentOf(parentId);
+      if (!parent)
+        throw new Error(`parent ${parentId} cannot accept children`);
+      parent.appendChild(instance);
+      xy(pos, instance);
+    } catch (err) {
+      removeQuietly2(instance);
+      throw err;
+    }
     return { id: instance.id, name: instance.name, componentKey };
   });
   var getSelection = method(z.object({}), () => ({
@@ -867,7 +978,7 @@
       note = "viewport export approximated by rendering all top-level nodes";
     }
     const figFormat = format.toUpperCase();
-    const bytes = await node.exportAsync({ format: figFormat, constraint: { type: "SCALE", value: scale } });
+    const bytes = await exportBytes(node, { format: figFormat, constraint: { type: "SCALE", value: scale } }, figFormat);
     return { data: bytesToBase64(bytes), mimeType: MIME_BY_FORMAT[figFormat], note };
   });
   var EXPORT_FORMATS = ["png", "jpg", "svg", "pdf"];
@@ -879,9 +990,18 @@
     const node = await requireNode(nodeId);
     const figFormat = format.toUpperCase();
     const settings = figFormat === "PNG" || figFormat === "JPG" ? { format: figFormat, constraint: { type: "SCALE", value: scale } } : { format: figFormat };
-    const bytes = await node.exportAsync(settings);
+    const bytes = await exportBytes(node, settings, figFormat);
     return { data: bytesToBase64(bytes), mimeType: MIME_BY_FORMAT[figFormat] };
   });
+  async function exportBytes(node, settings, format) {
+    await ensureNodeLoaded(node);
+    try {
+      return await node.exportAsync(settings);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`export of node ${node.id} (${node.type}) as ${format} failed: ${reason}. ` + `The format or settings may be unsupported in this editor.`);
+    }
+  }
   var notify = method(z.object({ message: z.string() }), ({ message }) => {
     figma.notify(message);
     return null;
@@ -922,39 +1042,92 @@ ${code}
     execute
   };
   function dispatch(msg) {
-    if (msg.type !== "request" || typeof msg.id !== "number" || typeof msg.method !== "string")
-      return;
-    const id = msg.id;
-    const def = METHODS[msg.method];
-    if (!def) {
-      reply(id, false, null, `unknown method ${msg.method}`);
-      return;
+    try {
+      handle(msg);
+    } catch (err) {
+      safeReply(typeof msg?.id === "number" ? msg.id : -1, false, null, errorMessage(err));
     }
-    const parsed = def.schema.safeParse(msg.params ?? {});
-    if (!parsed.success) {
-      const issue = parsed.error.issues.map((i4) => `${i4.path}: ${i4.message}`).join("; ");
-      reply(id, false, null, `bad params for ${msg.method}: ${issue}`);
-      return;
-    }
-    Promise.resolve(def.run(parsed.data)).then((result) => reply(id, true, result, null)).catch((err) => reply(id, false, null, err instanceof Error ? err.message : String(err)));
   }
-  function reply(id, ok, result, error) {
-    figma.ui.postMessage({ source: "figma-bridge", type: "response", id, ok, result, error });
+  function handle(msg) {
+    if (msg?.type !== "request")
+      return;
+    if (typeof msg.id !== "number" || typeof msg.method !== "string") {
+      safeReply(typeof msg.id === "number" ? msg.id : -1, false, null, "bad request: expected numeric id and string method");
+      return;
+    }
+    const id = msg.id;
+    const method2 = msg.method;
+    if (!Object.prototype.hasOwnProperty.call(METHODS, method2)) {
+      safeReply(id, false, null, `unknown method ${method2}`);
+      return;
+    }
+    const def = METHODS[method2];
+    let replied = false;
+    const finish = (ok, result, error) => {
+      if (replied)
+        return;
+      replied = true;
+      safeReply(id, ok, result, error);
+    };
+    try {
+      const parsed = def.schema.safeParse(msg.params ?? {});
+      if (!parsed.success) {
+        const issue = parsed.error.issues.map((i4) => `${i4.path}: ${i4.message}`).join("; ");
+        finish(false, null, `bad params for ${method2}: ${issue}`);
+        return;
+      }
+      Promise.resolve().then(() => def.run(parsed.data)).then((result) => finish(true, result, null), (err) => finish(false, null, errorMessage(err)));
+    } catch (err) {
+      finish(false, null, errorMessage(err));
+    }
+  }
+  function errorMessage(err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  function safeReply(id, ok, result, error) {
+    try {
+      figma.ui.postMessage({ source: "figma-bridge", type: "response", id, ok, result, error });
+    } catch (err) {
+      try {
+        console.warn("[figma-bridge] failed to post reply", id, err);
+      } catch {}
+    }
   }
 
   // src/code.ts
   figma.showUI(__html__, { width: 240, height: 120, themeColors: true });
+  function post(message) {
+    try {
+      figma.ui.postMessage(message);
+    } catch (err) {
+      try {
+        console.warn("[figma-bridge] postMessage failed", err);
+      } catch {}
+    }
+  }
   figma.on("selectionchange", () => {
-    figma.ui.postMessage({
-      source: "figma-bridge",
-      type: "event",
-      name: "selectionchange",
-      nodes: figma.currentPage.selection.map((n8) => n8.id)
-    });
+    try {
+      post({
+        source: "figma-bridge",
+        type: "event",
+        name: "selectionchange",
+        nodes: figma.currentPage.selection.map((n8) => n8.id)
+      });
+    } catch (err) {
+      try {
+        console.warn("[figma-bridge] selectionchange failed", err);
+      } catch {}
+    }
   });
   figma.ui.onmessage = (msg) => {
-    if (msg?.source !== "figma-bridge")
-      return;
-    dispatch(msg);
+    try {
+      if (msg?.source !== "figma-bridge")
+        return;
+      dispatch(msg);
+    } catch (err) {
+      try {
+        console.warn("[figma-bridge] onmessage failed", err);
+      } catch {}
+    }
   };
 })();
